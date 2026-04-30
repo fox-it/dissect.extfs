@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, BinaryIO
 from uuid import UUID
 
 from dissect.util import ts
+from dissect.util.blockbitmap import bitmap_to_runs
 from dissect.util.stream import RangeStream, RunlistStream
 
 from dissect.extfs.c_ext import (
@@ -97,6 +98,7 @@ class ExtFS:
 
         self.get_inode = lru_cache(1024)(self.get_inode)
         self._read_group_desc = lru_cache(356)(self._read_group_desc)
+        self.get_group_data_block_allocation = lru_cache(100)(self.get_group_data_block_allocation)
 
     @cached_property
     def journal(self) -> JDB2:
@@ -139,6 +141,26 @@ class ExtFS:
             raise Error(f"inum out of range {c_ext.EXT2_BAD_INO}-{self.sb.s_inodes_count}: {inum}")
 
         return INode(self, inum, filename, filetype)
+
+    def get_group_data_block_allocation(self, group_num: int) -> tuple[RunlistStream, RunlistStream]:
+        """For a given group number, parse the associated data block bitmap. Returns a tuple of streams: the first being
+        the unallocated space, the second being the allocated space.
+        """
+        group_desc = self._read_group_desc(group_num)
+        bitmap_block_offset = group_desc.bg_block_bitmap_lo | (group_desc.bg_block_bitmap_hi << 32)
+        self.fh.seek(bitmap_block_offset * self.block_size)
+        bitmap = self.fh.read(self.block_size)
+
+        initial_block_num = group_num * self.sb.s_blocks_per_group + self.sb.s_first_data_block
+        num_blocks = min(self.sb.s_blocks_per_group, self.block_count - initial_block_num)
+        unallocated, allocated = bitmap_to_runs(bitmap, initial_block_num, num_blocks)
+        allocated_stream = RunlistStream(
+            self.fh, allocated, sum(length for _, length in allocated) * self.block_size, self.block_size
+        )
+        unallocated_stream = RunlistStream(
+            self.fh, unallocated, sum(length for _, length in unallocated) * self.block_size, self.block_size
+        )
+        return unallocated_stream, allocated_stream
 
     def _read_group_desc(self, group_num: int) -> c_ext.ext2_group_desc | c_ext.ext4_group_desc:
         if group_num >= self.groups_count:
