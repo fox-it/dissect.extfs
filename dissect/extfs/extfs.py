@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, BinaryIO
 from uuid import UUID
 
 from dissect.util import ts
-from dissect.util.blockbitmap import bitmap_to_runs
+from dissect.util.bitmap import bitmap_to_runlists
 from dissect.util.stream import RangeStream, RunlistStream
 
 from dissect.extfs.c_ext import (
@@ -153,7 +153,7 @@ class ExtFS:
 
         initial_block_num = group_num * self.sb.s_blocks_per_group + self.sb.s_first_data_block
         num_blocks = min(self.sb.s_blocks_per_group, self.block_count - initial_block_num)
-        unallocated, allocated = bitmap_to_runs(bitmap, initial_block_num, num_blocks)
+        unallocated, allocated = bitmap_to_runlists(bitmap, initial_block_num, num_blocks)
         allocated_stream = RunlistStream(
             self.fh, allocated, sum(length for _, length in allocated) * self.block_size, self.block_size
         )
