@@ -372,26 +372,19 @@ class INode:
                             break
 
                 runs = []
-                if blocks:
-                    run_offset = None
-                    run_size = 1
+                for block in blocks:
+                    # A block address of 0 is a sparse block
+                    block = block or None
 
-                    for block in blocks:
-                        if run_offset is None:
-                            run_offset = block
+                    if runs:
+                        run_offset, run_size = runs[-1]
+                        if (block is None and run_offset is None) or (
+                            block is not None and run_offset is not None and block == run_offset + run_size
+                        ):
+                            runs[-1] = (run_offset, run_size + 1)
                             continue
 
-                        if block == run_offset + run_size:
-                            run_size += 1
-                        else:
-                            if run_offset == 0:
-                                runs.append((None, run_size))
-                            else:
-                                runs.append((run_offset, run_size))
-                            run_offset = block
-                            run_size = 1
-
-                    runs.append((run_offset, run_size))
+                    runs.append((block, 1))
 
                 self._runlist = runs
 
@@ -431,9 +424,12 @@ def _parse_indirect(inode: INode, offset: int, num_blocks: int, level: int) -> l
         inode.extfs.fh.seek(offset * inode.extfs.block_size)
         return c_ext.uint32[read_blocks](inode.extfs.fh)
 
+    max_level_blocks = offsets_per_block**level
+    if offset == 0:
+        return [0] * min(num_blocks, max_level_blocks)
+
     blocks = []
 
-    max_level_blocks = offsets_per_block**level
     blocks_per_nest = max_level_blocks // offsets_per_block
     read_blocks = (num_blocks + blocks_per_nest - 1) // blocks_per_nest
     read_blocks = min(read_blocks, offsets_per_block)
