@@ -89,9 +89,38 @@ def test_symlinks(ext4_symlink_bin: BinaryIO) -> None:
 @patch("dissect.extfs.extfs.ExtFS")
 def test_infinite_loop_protection(ExtFS: ExtFS, log: Logger, *args) -> None:
     ExtFS.sb.s_inodes_count = 69
+    ExtFS.sb.s_feature_incompat = 0
     ExtFS._dirtype = c_ext.ext2_dir_entry_2
     inode = INode(ExtFS, 1, filetype=stat.S_IFDIR)
     inode.size = 16
     for _ in inode.iterdir():
         pass
     assert call.critical("Zero-length directory entry in %s (offset 0x%x)", inode, 0) in log.mock_calls
+
+
+def test_inline_data(ext4_inline_data_bin: BinaryIO) -> None:
+    extfs = ExtFS(ext4_inline_data_bin)
+
+    for name, size, inline in (("small_40", 40, True), ("medium_100", 100, True), ("large_150", 150, False)):
+        inode = extfs.get(name)
+        assert bool(inode.inode.i_flags & c_ext.EXT4_INLINE_DATA_FL) == inline
+        assert inode.open().read() == bytes(65 + i % 26 for i in range(size))
+
+    inline_dir = extfs.get("inline_dir")
+    assert inline_dir.inode.i_flags & c_ext.EXT4_INLINE_DATA_FL
+    entries = inline_dir.listdir()
+    assert sorted(entries) == [".", "..", "a"]
+    assert entries["."].inum == inline_dir.inum
+    assert entries[".."].inum == extfs.root.inum
+    assert extfs.get("inline_dir/a").open().read() == b"a\n"
+
+    xattr_dir = extfs.get("xattr_dir")
+    assert xattr_dir.inode.i_flags & c_ext.EXT4_INLINE_DATA_FL
+    assert xattr_dir.size == 84
+    names = ["one", "two", "three", "four", "five", "six"]
+    assert [entry.filename for entry in xattr_dir.iterdir()] == [".", "..", *names]
+    for name in names:
+        assert extfs.get(f"xattr_dir/{name}").inum == extfs.get(f"targets/{name}").inum
+        assert extfs.get(f"xattr_dir/{name}").open().read() == f"{name}\n".encode()
+
+    assert sorted(extfs.get("block_dir").listdir())[2:] == [f"file_{i:02d}" for i in range(40)]
