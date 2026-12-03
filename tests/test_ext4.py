@@ -95,3 +95,20 @@ def test_infinite_loop_protection(ExtFS: ExtFS, log: Logger, *args) -> None:
     for _ in inode.iterdir():
         pass
     assert call.critical("Zero-length directory entry in %s (offset 0x%x)", inode, 0) in log.mock_calls
+
+
+def test_xattr_ibody(ext4_xattr_ibody_bin: BinaryIO) -> None:
+    extfs = ExtFS(ext4_xattr_ibody_bin)
+    assert extfs.sb.s_inode_size == 512
+
+    inode = extfs.get("many_xattrs")
+    assert inode.inode.i_extra_isize == 32
+    assert inode.inode.i_file_acl_lo == 0
+    assert [(xattr.name, xattr.value) for xattr in inode.xattr] == [
+        (f"user.key{i}", f"value_{i}".encode()) for i in range(1, 10)
+    ]
+
+    inode = extfs.get("extra_isize_28")
+    assert inode.inode.i_extra_isize == 28
+    assert inode.inode.i_file_acl_lo == 0
+    assert [(xattr.name, xattr.value) for xattr in inode.xattr] == [("user.name", b"hello")]

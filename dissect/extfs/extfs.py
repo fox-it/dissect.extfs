@@ -181,7 +181,7 @@ class INode:
         return f"<inode {self.inum}>"
 
     @cached_property
-    def inode(self) -> c_ext.ext4_inode:
+    def _offset(self) -> int:
         block_group_num, index = divmod(self.inum - 1, self.extfs.sb.s_inodes_per_group)
         block_group = self.extfs._read_group_desc(block_group_num)
 
@@ -190,9 +190,30 @@ class INode:
         else:
             table_block = block_group.bg_inode_table_lo
 
-        offset = table_block * self.extfs.block_size + index * self.extfs.sb.s_inode_size
-        self.extfs.fh.seek(offset)
+        return table_block * self.extfs.block_size + index * self.extfs.sb.s_inode_size
+
+    @cached_property
+    def inode(self) -> c_ext.ext4_inode:
+        self.extfs.fh.seek(self._offset)
         return c_ext.ext4_inode(self.extfs.fh)
+
+    def _read_ibody_xattr_area(self) -> bytes:
+        """Return the in-inode extended attribute area.
+
+        The area starts after the extra inode fields, so its offset depends on ``i_extra_isize``, and it runs to the
+        end of the on-disk inode, which is ``s_inode_size`` bytes.
+        """
+        inode_size = self.extfs.sb.s_inode_size
+        if inode_size <= c_ext.EXT2_GOOD_OLD_INODE_SIZE:
+            return b""
+
+        extra_isize = self.inode.i_extra_isize
+        start = c_ext.EXT2_GOOD_OLD_INODE_SIZE + extra_isize
+        if extra_isize % 4 or start + len(c_ext.ext4_xattr_ibody_header) > inode_size:
+            return b""
+
+        self.extfs.fh.seek(self._offset + start)
+        return self.extfs.fh.read(inode_size - start)
 
     @cached_property
     def size(self) -> int:
@@ -215,13 +236,14 @@ class INode:
     def xattr(self) -> list[XAttr]:
         xattr = []
 
-        if self.inode.i_extra.strip(b"\x00"):
-            buf = io.BytesIO(self.inode.i_extra)
+        ibody = self._read_ibody_xattr_area()
+        if ibody.strip(b"\x00"):
+            buf = io.BytesIO(ibody)
             hdr = c_ext.ext4_xattr_ibody_header(buf)
             if hdr.h_magic != c_ext.EXT4_XATTR_MAGIC:
                 raise Error("Invalid xattr magic value")
 
-            xattr.extend(_iter_xattr(self, buf, len(self.inode.i_extra), 4))
+            xattr.extend(_iter_xattr(self, buf, len(ibody), 4))
 
         if self.inode.i_file_acl_lo:
             block = (self.inode.i_file_acl_high << 32) | self.inode.i_file_acl_lo

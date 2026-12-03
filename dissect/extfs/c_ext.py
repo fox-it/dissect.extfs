@@ -25,6 +25,8 @@ ext_def = """
 #define EXT2_MAX_BLOCK_SIZE     4096
 #define EXT4_MAX_BLOCK_SIZE     65536
 
+#define EXT2_GOOD_OLD_INODE_SIZE    128     // size of the inode without the extra fields
+
 #define EXT2_FEATURE_COMPAT_DIR_PREALLOC        0x0001
 #define EXT2_FEATURE_COMPAT_IMAGIC_INODES       0x0002
 #define EXT3_FEATURE_COMPAT_HAS_JOURNAL         0x0004
