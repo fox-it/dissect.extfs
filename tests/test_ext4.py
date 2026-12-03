@@ -95,3 +95,23 @@ def test_infinite_loop_protection(ExtFS: ExtFS, log: Logger, *args) -> None:
     for _ in inode.iterdir():
         pass
     assert call.critical("Zero-length directory entry in %s (offset 0x%x)", inode, 0) in log.mock_calls
+
+
+def test_sparse_indirect(ext2_sparse_bin: BinaryIO) -> None:
+    extfs = ExtFS(ext2_sparse_bin)
+
+    sparse_end = extfs.get("sparse_end")
+    assert sparse_end.dataruns() == [(14, 2), (None, 14)]
+    assert sparse_end.open().read() == b"A" * 8192 + b"\x00" * (65536 - 8192)
+
+    sparse_all = extfs.get("sparse_all")
+    assert sparse_all.dataruns() == [(None, 10)]
+    assert sparse_all.open().read() == b"\x00" * 40960
+
+    # The data sits behind the triple indirect block, the double indirect block pointer in the inode is 0
+    sparse_far = extfs.get("sparse_far")
+    assert sparse_far.size == (5 << 30) + 4096
+    assert sparse_far.dataruns() == [(None, 1310720), (19, 1)]
+    fh = sparse_far.open()
+    fh.seek(5 << 30)
+    assert fh.read() == b"B" * 4096
