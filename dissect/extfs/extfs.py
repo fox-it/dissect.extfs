@@ -299,6 +299,10 @@ class INode:
         if self.filetype != stat.S_IFDIR:
             raise NotADirectoryError(f"{self!r} is not a directory")
 
+        if self._is_inline:
+            yield from self._iterdir_inline()
+            return
+
         buf = self.open()
         offset = 0
 
@@ -321,6 +325,56 @@ class INode:
 
             offset += direntry.rec_len
             buf.seek(offset)
+
+    @property
+    def _is_inline(self) -> bool:
+        return bool(
+            self.extfs.sb.s_feature_incompat & c_ext.EXT4_FEATURE_INCOMPAT_INLINE_DATA
+            and self.inode.i_flags & c_ext.EXT4_INLINE_DATA_FL
+        )
+
+    def _iterdir_inline(self) -> Iterator[INode]:
+        # An inline directory stores the inode number of its parent in the first 4 bytes of i_block, followed by
+        # directory entries in the rest of i_block and in the value of the system.data extended attribute. There are
+        # no entries for "." and "..", so they are added here.
+        i_block = bytes(self.inode.i_block)
+        parent = int.from_bytes(i_block[:4], "little")
+
+        yield self.extfs.get_inode(self.inum, ".", stat.S_IFDIR)
+        yield self.extfs.get_inode(parent, "..", stat.S_IFDIR)
+
+        yield from self._iter_dirent_buf(i_block[4:])
+        yield from self._iter_dirent_buf(self._inline_xattr_data())
+
+    def _iter_dirent_buf(self, buf: bytes) -> Iterator[INode]:
+        header_size = len(self.extfs._dirtype)
+        offset = 0
+
+        while offset + header_size <= len(buf):
+            direntry = self.extfs._dirtype(buf[offset : offset + header_size])
+
+            if direntry.rec_len == 0:
+                log.critical("Zero-length directory entry in %s (offset 0x%x)", self, offset)
+                return
+
+            if 0 < direntry.inode < self.extfs.sb.s_inodes_count:
+                name_offset = offset + header_size
+                fname = buf[name_offset : name_offset + direntry.name_len].decode(errors="surrogateescape")
+                ftype = direntry.file_type if self.extfs._dirtype == c_ext.ext2_dir_entry_2 else None
+
+                if ftype:
+                    ftype = FILETYPES[ftype]
+
+                yield self.extfs.get_inode(direntry.inode, fname, ftype)
+
+            offset += direntry.rec_len
+
+    def _inline_xattr_data(self) -> bytes:
+        # Inline data that does not fit in i_block continues in the system.data extended attribute
+        for xattr in self.xattr:
+            if xattr.name == "system.data":
+                return xattr.value
+        return b""
 
     def dataruns(self) -> list[tuple[int | None, int]]:
         if not self._runlist:
@@ -398,7 +452,15 @@ class INode:
         return self._runlist
 
     def open(self) -> BinaryIO:
-        if self.inode.i_flags & c_ext.EXT4_INLINE_DATA_FL or (self.filetype == stat.S_IFLNK and self.size < 60):
+        if self._is_inline:
+            data = bytes(self.inode.i_block)
+            if self.size > len(data):
+                data += self._inline_xattr_data()
+            buf = io.BytesIO(data[: self.size])
+            # Need to add a size attribute to maintain compatibility with dissect streams
+            buf.size = self.size
+            return buf
+        if self.filetype == stat.S_IFLNK and self.size < 60:
             buf = io.BytesIO(memoryview(self.inode.i_block)[: self.size])
             # Need to add a size attribute to maintain compatibility with dissect streams
             buf.size = self.size
