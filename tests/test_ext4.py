@@ -95,3 +95,22 @@ def test_infinite_loop_protection(ExtFS: ExtFS, log: Logger, *args) -> None:
     for _ in inode.iterdir():
         pass
     assert call.critical("Zero-length directory entry in %s (offset 0x%x)", inode, 0) in log.mock_calls
+
+
+def test_meta_bg(ext4_meta_bg_bin: BinaryIO) -> None:
+    extfs = ExtFS(ext4_meta_bg_bin)
+
+    assert extfs.sb.s_feature_incompat & c_ext.EXT2_FEATURE_INCOMPAT_META_BG
+    assert extfs.groups_count == 48
+
+    files = extfs.get("files").listdir()
+    for i in range(600):
+        assert files[f"f{i:03d}"].open().read() == f"file {i}\n".encode()
+    assert files["f599"].inum == 612
+
+    # One descriptor block per meta group of 16 groups, in the first group of each meta group
+    assert extfs._group_desc_offset(0) == 2 * 1024
+    assert extfs._group_desc_offset(1) == 2 * 1024 + 64
+    assert extfs._group_desc_offset(16) == 4097 * 1024
+    assert extfs._group_desc_offset(38) == 8193 * 1024 + 6 * 64
+    assert extfs._read_group_desc(38).bg_inode_table_lo == 8250

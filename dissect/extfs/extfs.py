@@ -144,8 +144,7 @@ class ExtFS:
         if group_num >= self.groups_count:
             raise Error("Group number exceeds amount of groups")
 
-        offset = self.groups_offset + group_num * self._group_desc_size
-        self.fh.seek(offset)
+        self.fh.seek(self._group_desc_offset(group_num))
         group_desc = self._group_desc_struct(self.fh)
 
         if self._group_desc_struct == c_ext.ext4_group_desc:
@@ -161,6 +160,45 @@ class ExtFS:
             raise Error("Group descriptor block locations exceed last block")
 
         return group_desc
+
+    def _group_desc_offset(self, group_num: int) -> int:
+        """Return the byte offset of the descriptor of the given group.
+
+        Without ``meta_bg``, all group descriptors follow the superblock in one contiguous table. With ``meta_bg``,
+        the groups are split into meta groups of one descriptor block each, starting at ``s_first_meta_bg``. The
+        descriptor block of a meta group is stored in the first block group of that meta group, right after its
+        superblock backup if it has one.
+        """
+        descs_per_block = self.block_size // self._group_desc_size
+        meta_group, index = divmod(group_num, descs_per_block)
+
+        if not self.sb.s_feature_incompat & c_ext.EXT2_FEATURE_INCOMPAT_META_BG or meta_group < self.sb.s_first_meta_bg:
+            return self.groups_offset + group_num * self._group_desc_size
+
+        first_group = meta_group * descs_per_block
+        block = self.sb.s_first_data_block + first_group * self.sb.s_blocks_per_group
+        if self._group_has_super(first_group):
+            block += 1
+        if self.block_size == 1024 and meta_group == 0 and self.sb.s_first_data_block == 0:
+            block += 1
+
+        return block * self.block_size + index * self._group_desc_size
+
+    def _group_has_super(self, group_num: int) -> bool:
+        """Return whether the given group holds a superblock (backup)."""
+        if group_num == 0:
+            return True
+
+        if self.sb.s_feature_compat & c_ext.EXT4_FEATURE_COMPAT_SPARSE_SUPER2:
+            return group_num in self.sb.s_backup_bgs
+
+        if group_num <= 1 or not self.sb.s_feature_ro_compat & c_ext.EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER:
+            return True
+
+        if not group_num & 1:
+            return False
+
+        return any(_is_power_of(group_num, base) for base in (3, 5, 7))
 
 
 class INode:
@@ -492,6 +530,13 @@ def _iter_xattr(inode: INode, buf: BinaryIO, end: int, value_offset: int = 0) ->
             offset += (len(entry) + c_ext.EXT4_XATTR_ROUND) & (~c_ext.EXT4_XATTR_ROUND & 0xFFFFFFFF)
         except EOFError:
             break
+
+
+def _is_power_of(value: int, base: int) -> bool:
+    num = base
+    while num < value:
+        num *= base
+    return num == value
 
 
 def _parse_ns_ts(time: int, time_extra: int) -> int:
