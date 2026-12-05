@@ -43,6 +43,10 @@ def test_ext4(ext4_bin: BinaryIO) -> None:
     assert extfs.journal
     assert len(list(extfs.journal.commits())) == 2
 
+    unallocated, allocated = extfs.get_group_data_block_allocation(0)
+    assert allocated.runlist == [(1, 1091), (1604, 1)]
+    assert unallocated.runlist == [(1092, 512), (1605, 443)]
+
 
 def test_xattr(ext4_bin: BinaryIO) -> None:
     e = ExtFS(ext4_bin)
