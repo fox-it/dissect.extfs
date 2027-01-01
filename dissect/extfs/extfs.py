@@ -36,6 +36,10 @@ log = logging.getLogger(__name__)
 log.setLevel(os.getenv("DISSECT_LOG_EXTFS", "CRITICAL"))
 
 
+# The deepest extent tree Linux reads (EXT4_MAX_EXTENT_DEPTH)
+EXT4_MAX_EXTENT_DEPTH = 5
+
+
 class ExtFS:
     def __init__(self, fh: BinaryIO):
         self.fh = fh
@@ -447,25 +451,52 @@ def _parse_indirect(inode: INode, offset: int, num_blocks: int, level: int) -> l
     return blocks
 
 
-def _parse_extents(inode: INode, buf: bytes) -> Iterator[c_ext.ext4_extent]:
+def _parse_extents(
+    inode: INode, buf: bytes, depth: int | None = None, seen: set[int] | None = None
+) -> Iterator[c_ext.ext4_extent]:
     extent_header = c_ext.ext4_extent_header(buf)
 
     if extent_header.eh_magic != 0xF30A:
         raise Error("Invalid extent_header magic")
+
+    # Checked as Linux's ext4_ext_check does: a crafted tree whose index entries point back at their own nodes, or all
+    # at one child, would be walked forever or fan out geometrically
+    if seen is None:
+        # The root, in the inode's 60-byte i_block
+        seen = set()
+        capacity = 4
+        if extent_header.eh_depth > EXT4_MAX_EXTENT_DEPTH:
+            raise Error(f"Extent tree depth {extent_header.eh_depth} exceeds {EXT4_MAX_EXTENT_DEPTH}")
+    else:
+        capacity = (inode.extfs.block_size - len(c_ext.ext4_extent_header)) // len(c_ext.ext4_extent)
+        if extent_header.eh_depth != depth:
+            raise Error(f"Extent tree node has depth {extent_header.eh_depth}, expected {depth}")
+
+    if extent_header.eh_entries > extent_header.eh_max or extent_header.eh_max > capacity:
+        raise Error(
+            f"Extent tree node has {extent_header.eh_entries} of {extent_header.eh_max} entries, "
+            f"but holds at most {capacity}"
+        )
 
     if extent_header.eh_depth == 0:
         for _ in range(extent_header.eh_entries):
             extent = c_ext.ext4_extent(buf)
             yield extent
     else:
+        children = []
         for _ in range(extent_header.eh_entries):
             idx = c_ext.ext4_extent_idx(buf)
-            child = (idx.ei_leaf_hi << 32) | idx.ei_leaf_lo
+            children.append((idx.ei_leaf_hi << 32) | idx.ei_leaf_lo)
+
+        for child in children:
+            if child in seen:
+                raise Error(f"Extent tree refers to block {child} twice")
+            seen.add(child)
 
             fh = inode.extfs.fh
             fh.seek(child * inode.extfs.block_size)
             blockbuf = io.BytesIO(fh.read(inode.extfs.block_size))
-            yield from _parse_extents(inode, blockbuf)
+            yield from _parse_extents(inode, blockbuf, extent_header.eh_depth - 1, seen)
 
 
 def _iter_xattr(inode: INode, buf: BinaryIO, end: int, value_offset: int = 0) -> Iterator[XAttr]:
